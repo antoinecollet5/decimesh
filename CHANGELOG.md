@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/).
 
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-14
 
 First public release.
 
