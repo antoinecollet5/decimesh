@@ -1,0 +1,135 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "decimesh"
+# The version is taken from Cargo.toml: bump it there only.
+dynamic = ["version"]
+description = "Fast Rust-based decimation of triangle meshes with a guaranteed error bound: exact simplification of planar regions (e.g. vertical crop walls), then error-bounded decimation, keeping meshes watertight and manifold."
+readme = "README.rst"
+requires-python = ">=3.10"
+authors = [{ name = "Antoine Collet", email = "antoine.collet5@gmail.com" }]
+keywords = ["mesh", "simplification", "decimation", "remeshing", "planar", "watertight", "triangulation", "pyvista", "geology", "Rust"]
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+    "Typing :: Typed",
+]
+dependencies = ["numpy>=1.22"]
+
+[project.optional-dependencies]
+visualization = ["pyvista>=0.40"]
+all = ["decimesh[visualization]"]
+
+[project.urls]
+Homepage = "https://github.com/antoinecollet5/decimesh"
+Documentation = "https://decimesh.readthedocs.io"
+Repository = "https://github.com/antoinecollet5/decimesh"
+Issues = "https://github.com/antoinecollet5/decimesh/issues"
+Changelog = "https://github.com/antoinecollet5/decimesh/blob/master/CHANGELOG.md"
+
+# Development dependencies (PEP 735): `uv sync` installs the `dev` group by default,
+# `pip install --group dev` works with pip >= 25.1.
+[dependency-groups]
+# PyVista is optional for the tests (it has no wheels for every Python / platform).
+test = ["pytest>=8", "pytest-cov"]
+lint = ["ruff==0.17.6", "ty==1.3.0", "codespell>=2.3", "pre-commit>=4", "pre-commit-hooks>=5"]
+examples = ["marimo", "pyvista>=0.40"]
+# Building the documentation needs neither Rust nor an installed decimesh (see docs/sources/conf.py).
+docs = [
+    "numpy>=1.22",
+    "sphinx>=8",
+    "pydata-sphinx-theme>=0.16",
+    "myst-parser>=4",
+    "sphinx-copybutton>=0.5",
+]
+dev = [
+    "maturin>=1.9,<2",
+    "pyvista>=0.40",
+    { include-group = "test" },
+    { include-group = "lint" },
+    { include-group = "docs" },
+]
+
+[tool.uv]
+# `uv sync` / `uv run` rebuild the extension (release mode) whenever the Rust code changes.
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }]
+
+[tool.maturin]
+python-source = "python"
+module-name = "decimesh._decimesh"
+features = ["pyo3/extension-module"]
+# Keep the source distribution lean; tests are included so that it can be tested.
+include = [{ path = "tests/**/*.py", format = "sdist" }]
+exclude = [
+    { path = "**/__pycache__/**", format = "sdist" },
+    { path = ".github/**", format = "sdist" },
+    { path = ".pre-commit-config.yaml", format = "sdist" },
+    { path = "uv.lock", format = "sdist" },
+]
+
+[tool.ruff]
+line-length = 100
+extend-include = ["*.pyi"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "UP",       # pyupgrade
+    "B",        # bugbear
+    "C4",       # comprehensions
+    "SIM",      # simplify
+    "PT",       # pytest style
+    "NPY",      # numpy-specific rules
+    "PERF",     # performance anti-patterns
+    "RUF",      # ruff-specific rules
+]
+
+[tool.ruff.lint.per-file-ignores]
+# marimo notebooks: cells return values and re-import names by design.
+"examples/*.py" = ["B018", "RUF005"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["decimesh"]
+# docs/sources/conf.py runs on Python >= 3.11, where tomllib is in the standard library.
+extra-standard-library = ["tomllib"]
+
+[tool.ty.src]
+include = ["python", "tests", "benchmark.py"]
+
+[tool.ty.analysis]
+# Optional dependencies, imported lazily.
+allowed-unresolved-imports = ["pyvista"]
+
+[tool.codespell]
+skip = "*.lock,target,.git"
+ignore-words-list = "collet"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
