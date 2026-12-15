@@ -20,6 +20,8 @@ use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use std::collections::{HashMap, HashSet};
 
 pub const NONE: u32 = u32::MAX;
+/// Marks the faces that cannot be in a planar patch, while patches are grown.
+const NOT_CAND: u32 = u32::MAX - 1;
 
 const KIND_FIXED: u8 = 0;
 const KIND_INTERIOR: u8 = 1;
@@ -132,12 +134,19 @@ fn point_segment_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
 pub(crate) struct Topo<'a> {
     pts: &'a [[f64; 3]],
     pub(crate) tris: &'a [[u32; 3]],
+    /// Vertex -> faces table (CSR). Emptied by `build_light`, which keeps only one face
+    /// and the number of faces of each vertex, and walks around vertices instead.
     vf_off: Vec<u32>,
     vf: Vec<u32>,
+    v_face: Vec<u32>,
+    v_deg: Vec<u8>,
     /// nbr[f][k] = face across edge (tris[f][k] -> tris[f][k+1]); NONE if border,
     /// non-manifold or inconsistently oriented.
     pub(crate) nbr: Vec<[u32; 3]>,
 }
+
+/// Max number of faces around a vertex for `Topo::fan`.
+pub(crate) const MAX_FAN: usize = 64;
 
 impl<'a> Topo<'a> {
     pub(crate) fn build(pts: &'a [[f64; 3]], tris: &'a [[u32; 3]]) -> Self {
@@ -166,6 +175,8 @@ impl<'a> Topo<'a> {
             tris,
             vf_off,
             vf,
+            v_face: Vec::new(),
+            v_deg: Vec::new(),
             nbr: Vec::new(),
         };
         let nbr: Vec<[u32; 3]> = tris
@@ -207,6 +218,96 @@ impl<'a> Topo<'a> {
         topo
     }
 
+    /// Like `build`, then drops the vertex -> faces table (12 bytes per face), keeping
+    /// one face and the number of faces of each vertex (5 bytes per vertex).
+    pub(crate) fn build_light(pts: &'a [[f64; 3]], tris: &'a [[u32; 3]]) -> Self {
+        let mut t = Self::build(pts, tris);
+        let nv = pts.len();
+        t.v_face = (0..nv)
+            .into_par_iter()
+            .map(|v| {
+                let (a, b) = (t.vf_off[v] as usize, t.vf_off[v + 1] as usize);
+                if a < b {
+                    t.vf[a]
+                } else {
+                    NONE
+                }
+            })
+            .collect();
+        t.v_deg = (0..nv)
+            .into_par_iter()
+            .map(|v| (t.vf_off[v + 1] - t.vf_off[v]).min(255) as u8)
+            .collect();
+        t.vf = Vec::new();
+        t.vf_off = Vec::new();
+        t
+    }
+
+    /// A face of vertex `v` (NONE if it has none).
+    #[inline]
+    pub(crate) fn first_face(&self, v: u32) -> u32 {
+        if self.vf_off.is_empty() {
+            self.v_face[v as usize]
+        } else {
+            self.faces_of(v).first().copied().unwrap_or(NONE)
+        }
+    }
+
+    /// The faces of vertex `v`, in `buf`; `None` when they cannot all be reached by
+    /// walking around `v` (open border, non-manifold or inconsistently oriented edge,
+    /// several fans), or when there are more than `MAX_FAN`.
+    pub(crate) fn fan(&self, v: u32, buf: &mut [u32; MAX_FAN]) -> Option<usize> {
+        if !self.vf_off.is_empty() {
+            let fs = self.faces_of(v);
+            if fs.len() > MAX_FAN {
+                return None;
+            }
+            buf[..fs.len()].copy_from_slice(fs);
+            return Some(fs.len());
+        }
+        let deg = self.v_deg[v as usize] as usize;
+        let start = self.v_face[v as usize];
+        if start == NONE || deg > MAX_FAN {
+            return None;
+        }
+        let pos = |f: u32| self.tris[f as usize].iter().position(|&x| x == v);
+        let mut n = 0;
+        let mut f = start;
+        // forward, across edge (v, t[k+1]): back to the start for a closed fan
+        loop {
+            buf[n] = f;
+            n += 1;
+            let k = pos(f)?;
+            let g = self.nbr[f as usize][k];
+            if g == start {
+                return (n == deg).then_some(n);
+            }
+            if g == NONE {
+                break;
+            }
+            if n == deg {
+                return None;
+            }
+            f = g;
+        }
+        // open fan (border vertex): backward from the start, across edge (t[k+2], v)
+        let mut f = start;
+        loop {
+            let k = pos(f)?;
+            let g = self.nbr[f as usize][(k + 2) % 3];
+            if g == NONE {
+                break;
+            }
+            if n == deg {
+                return None;
+            }
+            buf[n] = g;
+            n += 1;
+            f = g;
+        }
+        (n == deg).then_some(n)
+    }
+
     #[inline]
     pub(crate) fn faces_of(&self, v: u32) -> &[u32] {
         let v = v as usize;
@@ -222,11 +323,15 @@ impl<'a> Topo<'a> {
         let a = self.p(t[0]);
         cross(sub(self.p(t[1]), a), sub(self.p(t[2]), a))
     }
+    /// Is (a, b) an edge of the mesh? When the faces of `a` cannot all be reached,
+    /// answers `false`, so that the edge is checked as a new one (the safe side).
     #[inline]
     fn has_edge(&self, a: u32, b: u32) -> bool {
-        self.faces_of(a)
-            .iter()
-            .any(|&g| self.tris[g as usize].contains(&b))
+        let mut buf = [0u32; MAX_FAN];
+        match self.fan(a, &mut buf) {
+            Some(n) => buf[..n].iter().any(|&g| self.tris[g as usize].contains(&b)),
+            None => false,
+        }
     }
 }
 
@@ -250,118 +355,181 @@ fn grow_patches(t: &Topo, prm: &Params, dist_tol: f64) -> Patches {
     let nf = t.tris.len();
     let cos_tol = prm.angle_tol_deg.to_radians().cos();
     let sin_vert = prm.vertical_tol_deg.to_radians().sin();
-    let mut order: Vec<(f32, u32)> = (0..nf as u32)
+    // Seeds: candidate faces, largest first. A two-byte area bucket per face (0: not a
+    // candidate) and a counting sort keep this at 6 bytes per face instead of 8.
+    let double_area = |f: u32| -> Option<f64> {
+        let tr = t.tris[f as usize];
+        if tr[0] == tr[1] || tr[1] == tr[2] || tr[0] == tr[2] {
+            return None;
+        }
+        let c = t.face_cross(f);
+        let a2 = norm(c);
+        if a2.is_nan() || a2 <= 0.0 {
+            return None;
+        }
+        if prm.vertical_only && (c[2] / a2).abs() > sin_vert {
+            return None;
+        }
+        Some(a2)
+    };
+    let (lmin, lmax) = (0..nf as u32)
         .into_par_iter()
-        .filter_map(|f| {
-            let tr = t.tris[f as usize];
-            if tr[0] == tr[1] || tr[1] == tr[2] || tr[0] == tr[2] {
-                return None;
-            }
-            let c = t.face_cross(f);
-            let a2 = norm(c);
-            if a2.is_nan() || a2 <= 0.0 {
-                return None;
-            }
-            if prm.vertical_only && (c[2] / a2).abs() > sin_vert {
-                return None;
-            }
-            Some((a2 as f32, f))
+        .filter_map(|f| double_area(f).map(f64::log2))
+        .fold(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo, hi), l| (lo.min(l), hi.max(l)),
+        )
+        .reduce(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        );
+    const TOP: f64 = (u16::MAX - 1) as f64;
+    let bucket_scale = if lmax > lmin {
+        TOP / (lmax - lmin)
+    } else {
+        0.0
+    };
+    let key: Vec<u16> = (0..nf as u32)
+        .into_par_iter()
+        .map(|f| match double_area(f) {
+            Some(a2) => 1 + ((a2.log2() - lmin) * bucket_scale).clamp(0.0, TOP) as u16,
+            None => 0,
         })
         .collect();
-    order.par_sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
-
-    let mut is_cand = vec![false; nf];
-    for &(_, f) in &order {
-        is_cand[f as usize] = true;
+    let mut count = vec![0usize; 1 << 16];
+    for &k in &key {
+        count[k as usize] += 1;
     }
-    let mut patch_id = vec![NONE; nf];
+    // largest bucket first; within a bucket, by face index
+    let mut start_of = vec![0usize; 1 << 16];
+    let mut acc = 0;
+    for k in (1..1usize << 16).rev() {
+        start_of[k] = acc;
+        acc += count[k];
+    }
+    let mut order = vec![0u32; acc];
+    for (f, &k) in key.iter().enumerate() {
+        if k != 0 {
+            order[start_of[k as usize]] = f as u32;
+            start_of[k as usize] += 1;
+        }
+    }
+    // non-candidates are marked NOT_CAND, so that the growth skips them
+    let mut patch_id: Vec<u32> = key
+        .par_iter()
+        .map(|&k| if k == 0 { NOT_CAND } else { NONE })
+        .collect();
+    drop(key);
     let mut faces: Vec<u32> = Vec::new();
     let mut off: Vec<u32> = vec![0];
-    for &(_, s) in &order {
+    for &s in &order {
         if patch_id[s as usize] != NONE {
             continue;
         }
         let pid = (off.len() - 1) as u32;
         // Pass 1: grow while refitting the (area-weighted) plane, so that the plane of a
         // single, possibly noisy seed triangle does not cut a large patch short.
-        // Pass 2: regrow from the same seed against the final plane, held fixed: every
-        // vertex of the patch is then within `dist_tol` of the plane of the patch.
+        // Pass 2: the patch is the set of faces connected to the seed that fit the final
+        // plane, held fixed: every vertex of the patch is then within `dist_tol` of it.
         let start = faces.len();
-        let mut plane = {
+        let seed_plane = || {
             let c = t.face_cross(s);
             let n = scale(c, 1.0 / norm(c));
             (n, dot(n, t.p(t.tris[s as usize][0])))
         };
-        for pass in 0..2 {
-            let refit = pass == 0;
-            let (mut nacc, mut cacc, mut aacc) = ([0.0f64; 3], [0.0f64; 3], 0.0f64);
-            let add = |f: u32, nacc: &mut [f64; 3], cacc: &mut [f64; 3], aacc: &mut f64| {
-                let c = t.face_cross(f);
-                let a = 0.5 * norm(c);
-                let tr = t.tris[f as usize];
-                for i in 0..3 {
-                    nacc[i] += c[i];
-                    cacc[i] += a * (t.p(tr[0])[i] + t.p(tr[1])[i] + t.p(tr[2])[i]) / 3.0;
-                }
-                *aacc += a;
-            };
+        let fits = |g: u32, (n, d): ([f64; 3], f64)| {
+            let c = t.face_cross(g);
+            dot(c, n) >= cos_tol * norm(c)
+                && t.tris[g as usize]
+                    .iter()
+                    .all(|&v| (dot(n, t.p(v)) - d).abs() <= dist_tol)
+        };
+        let mut plane = seed_plane();
+        let add = |f: u32, acc: &mut ([f64; 3], [f64; 3], f64)| {
+            let c = t.face_cross(f);
+            let a = 0.5 * norm(c);
+            let [p0, p1, p2] = t.tris[f as usize].map(|v| t.p(v));
+            for (i, ci) in c.iter().enumerate() {
+                acc.0[i] += ci;
+                acc.1[i] += a * (p0[i] + p1[i] + p2[i]) / 3.0;
+            }
+            acc.2 += a;
+        };
+        // breadth-first growth from faces[from..], against `plane` (refitted if asked)
+        let grow = |from: usize,
+                    plane: &mut ([f64; 3], f64),
+                    refit: bool,
+                    faces: &mut Vec<u32>,
+                    patch_id: &mut Vec<u32>,
+                    acc: &mut ([f64; 3], [f64; 3], f64)| {
             let mut next_refit = 4usize;
-            patch_id[s as usize] = pid;
-            faces.push(s);
-            add(s, &mut nacc, &mut cacc, &mut aacc);
-            let mut i = start;
+            let mut i = from;
             while i < faces.len() {
                 let f = faces[i] as usize;
                 i += 1;
-                for k in 0..3 {
-                    let g = t.nbr[f][k];
-                    if g == NONE || patch_id[g as usize] != NONE || !is_cand[g as usize] {
+                for &g in &t.nbr[f] {
+                    if g == NONE || patch_id[g as usize] != NONE {
                         continue;
                     }
-                    let (n, d) = plane;
-                    let c = t.face_cross(g);
-                    if dot(c, n) < cos_tol * norm(c) {
-                        continue;
-                    }
-                    let tg = t.tris[g as usize];
-                    if tg.iter().any(|&v| (dot(n, t.p(v)) - d).abs() > dist_tol) {
+                    if !fits(g, *plane) {
                         continue;
                     }
                     patch_id[g as usize] = pid;
                     faces.push(g);
                     if refit {
-                        add(g, &mut nacc, &mut cacc, &mut aacc);
+                        add(g, acc);
                         if faces.len() - start >= next_refit {
                             next_refit *= 2;
-                            let nl = norm(nacc);
-                            if nl > 0.0 && aacc > 0.0 {
-                                let n = scale(nacc, 1.0 / nl);
-                                plane = (n, dot(n, scale(cacc, 1.0 / aacc)));
+                            let nl = norm(acc.0);
+                            if nl > 0.0 && acc.2 > 0.0 {
+                                let n = scale(acc.0, 1.0 / nl);
+                                *plane = (n, dot(n, scale(acc.1, 1.0 / acc.2)));
                             }
                         }
                     }
                 }
             }
-            if refit {
-                let nl = norm(nacc);
-                if nl > 0.0 && aacc > 0.0 {
-                    let n = scale(nacc, 1.0 / nl);
-                    plane = (n, dot(n, scale(cacc, 1.0 / aacc)));
-                }
+        };
+        let mut acc = ([0.0f64; 3], [0.0f64; 3], 0.0f64);
+        patch_id[s as usize] = pid;
+        faces.push(s);
+        add(s, &mut acc);
+        grow(start, &mut plane, true, &mut faces, &mut patch_id, &mut acc);
+        // too small to be kept: no need for the second pass
+        if faces.len() - start >= prm.min_patch_faces.max(2) {
+            let nl = norm(acc.0);
+            if nl > 0.0 && acc.2 > 0.0 {
+                let n = scale(acc.0, 1.0 / nl);
+                plane = (n, dot(n, scale(acc.1, 1.0 / acc.2)));
+            }
+            if !fits(s, plane) {
+                plane = seed_plane(); // the seed itself must fit the final plane
+            }
+            if faces[start..].iter().all(|&f| fits(f, plane)) {
+                // the faces found fit the final plane: just look for more around them
+                grow(
+                    start,
+                    &mut plane,
+                    false,
+                    &mut faces,
+                    &mut patch_id,
+                    &mut acc,
+                );
+            } else {
                 for &f in &faces[start..] {
                     patch_id[f as usize] = NONE;
                 }
                 faces.truncate(start);
-                // the seed itself must fit the final plane, otherwise keep its own plane
-                let (n, d) = plane;
-                let seed_fits = t.tris[s as usize]
-                    .iter()
-                    .all(|&v| (dot(n, t.p(v)) - d).abs() <= dist_tol);
-                if !seed_fits {
-                    let c = t.face_cross(s);
-                    let n = scale(c, 1.0 / norm(c));
-                    plane = (n, dot(n, t.p(t.tris[s as usize][0])));
-                }
+                patch_id[s as usize] = pid;
+                faces.push(s);
+                grow(
+                    start,
+                    &mut plane,
+                    false,
+                    &mut faces,
+                    &mut patch_id,
+                    &mut acc,
+                );
             }
         }
         if faces.len() - start < prm.min_patch_faces.max(2) {
@@ -373,6 +541,12 @@ fn grow_patches(t: &Topo, prm: &Params, dist_tol: f64) -> Patches {
             off.push(faces.len() as u32);
         }
     }
+    drop(order);
+    patch_id.par_iter_mut().for_each(|p| {
+        if *p == NOT_CAND {
+            *p = NONE;
+        }
+    });
     Patches {
         patch_id,
         off,
@@ -389,7 +563,11 @@ struct CreaseInfo {
 /// Returns (kind, crease neighbours, the two patches)
 fn classify(t: &Topo, pid: &[u32], v: u32) -> (u8, [u32; 2], [u32; 2]) {
     let fixed = (KIND_FIXED, [NONE; 2], [NONE; 2]);
-    let fs = t.faces_of(v);
+    let mut buf = [0u32; MAX_FAN];
+    let Some(n) = t.fan(v, &mut buf) else {
+        return fixed;
+    };
+    let fs = &buf[..n];
     if fs.is_empty() {
         return fixed;
     }
@@ -575,7 +753,7 @@ fn retriangulate(
         let tr = t.tris[f as usize];
         for k in 0..3 {
             let v = tr[k];
-            if kind[v as usize] == KIND_INTERIOR && t.faces_of(v)[0] == f {
+            if kind[v as usize] == KIND_INTERIOR && t.first_face(v) == f {
                 n_interior += 1;
             }
             let g = t.nbr[f as usize][k];
@@ -760,7 +938,11 @@ fn retriangulate(
             if cset.contains(&ekey(a, b)) {
                 continue;
             }
-            for &g in t.faces_of(a) {
+            let mut buf = [0u32; MAX_FAN];
+            let Some(n) = t.fan(a, &mut buf) else {
+                return Outcome::Fail; // cannot check: keep the patch as it is
+            };
+            for &g in &buf[..n] {
                 if patch_id[g as usize] != pid && t.tris[g as usize].contains(&b) {
                     return Outcome::Fail;
                 }
@@ -836,7 +1018,7 @@ pub fn simplify(pts: &[[f64; 3]], tris: &[[u32; 3]], prm: &Params) -> Result<Out
         ..Default::default()
     };
 
-    let topo = Topo::build(pts, tris);
+    let topo = Topo::build_light(pts, tris);
     let pt = grow_patches(&topo, prm, dist_tol);
     let np = pt.len();
     stats.planar_patches = np;
@@ -968,6 +1150,8 @@ pub fn simplify(pts: &[[f64; 3]], tris: &[[u32; 3]], prm: &Params) -> Result<Out
     }
 
     // ------------------------------------------------------------ assemble
+    // the topology (about 15 bytes per face) is not needed any more
+    drop(topo);
     let keep_face = |f: usize| {
         let p = pt.patch_id[f];
         p == NONE || matches!(status[p as usize], St::Unchanged | St::Failed)
@@ -998,7 +1182,6 @@ pub fn simplify(pts: &[[f64; 3]], tris: &[[u32; 3]], prm: &Params) -> Result<Out
         }
     }
     stats.crease_vertices_removed = removed.iter().filter(|&&r| r).count();
-    drop(topo);
 
     let mut remap = vec![NONE; nv];
     for t in &out_faces {

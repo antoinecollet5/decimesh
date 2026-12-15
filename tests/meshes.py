@@ -24,14 +24,6 @@ def terrain_block(
     is rotated by ``angle_deg`` around z, so that the walls are not axis-aligned.
     Faces are oriented outwards.
     """
-    xs = np.linspace(-100.0, 100.0, nx)
-    ys = np.linspace(-80.0, 80.0, ny)
-    ts = np.linspace(0.0, 1.0, nz)
-    gx, gy, gt = np.meshgrid(xs, ys, ts, indexing="ij")
-    pts = np.c_[gx.ravel(), gy.ravel(), (gt * terrain(gx, gy)).ravel()]
-    a = np.radians(angle_deg)
-    rot = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
-    pts = pts @ rot.T
 
     def vid(i: IntArray, j: IntArray, k: IntArray) -> IntArray:
         return (i * ny + j) * nz + k
@@ -64,10 +56,17 @@ def terrain_block(
     side(1, ny - 1, +1)
     side(2, 0, -1)
     side(2, nz - 1, +1)
-    # keep only the surface vertices (the lattice also has interior ones)
+    # coordinates of the surface vertices only (the lattice also has interior ones)
     f = np.concatenate(faces).astype(np.int64)
     used, f = np.unique(f, return_inverse=True)
-    return pts[used], f.reshape(-1, 3)
+    i, rest = np.divmod(used, ny * nz)
+    j, k = np.divmod(rest, nz)
+    x = np.linspace(-100.0, 100.0, nx)[i]
+    y = np.linspace(-80.0, 80.0, ny)[j]
+    pts = np.c_[x, y, np.linspace(0.0, 1.0, nz)[k] * terrain(x, y)]
+    a = np.radians(angle_deg)
+    rot = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    return pts @ rot.T, f.reshape(-1, 3)
 
 
 def grid_box(n: int = 10) -> tuple[FloatArray, IntArray]:

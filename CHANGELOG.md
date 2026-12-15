@@ -5,6 +5,27 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/).
 
 
+## [0.2.0] - Unreleased
+
+### Performance
+- Decimation: candidates are ranked with cheap tests, and the exact error certification
+  runs only on the collapses that are selected; a new face is certified by walking the
+  input faces under it; the mesh is reordered along a Morton curve; the work of each
+  round follows what changed, not the size of the mesh. About 20% faster on an
+  8.2-million-triangle envelope, and the parallel part grew, so more cores help more.
+- Memory: the planar pass keeps one face and the number of faces of each vertex
+  instead of the whole vertex-to-faces table, and orders its seeds with a counting sort
+  on area buckets; the decimation stores per-vertex quadrics in single precision,
+  relative to the vertex, and frees the output of the planar pass once it has copied
+  it. On an 8.2-million-triangle mesh, the peak above the input fell from 53 to about
+  30 bytes per triangle, for both `simplify_planar_arrays` and `decimate_arrays`.
+
+### Changed
+- The planar pass seeds its patches by area buckets instead of exact area: on large
+  meshes, the number of output triangles can differ very slightly (0.05% on the
+  benchmark). The guarantees are unchanged.
+
+
 ## [0.1.0] - 2026-12-14
 
 First public release.

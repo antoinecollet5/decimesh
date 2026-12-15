@@ -158,9 +158,10 @@ Performance tips
 
 - The work releases the GIL and uses all the available cores. Limit the number of
   threads with ``n_threads`` or the ``RAYON_NUM_THREADS`` environment variable.
-- On top of the input arrays, the planar simplification uses about 50 bytes per input
-  triangle. The decimation keeps a copy of the mesh it works on (the output of the
-  planar pass), plus about 100 bytes per triangle of it.
+- Memory, on top of the input arrays: the planar simplification peaks at about 30
+  bytes per input triangle, and so does ``decimate_arrays`` with its default planar
+  pass (it then works on the smaller output of that pass). Without the planar pass
+  (``planar_first=False``), the decimation needs about 80 bytes per input triangle.
 - Pass ``float64`` points and ``uint32`` C-contiguous faces to avoid a conversion copy.
 
 Interactive examples

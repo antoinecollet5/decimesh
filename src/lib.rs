@@ -4,7 +4,7 @@ mod core;
 mod decimate;
 
 use crate::core::{simplify, Params, Stats};
-use crate::decimate::{decimate, DecimateParams};
+use crate::decimate::{decimate, decimate_owned, DecimateParams};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -147,7 +147,8 @@ fn decimate_arrays<'py>(
             return Ok((decimate(p, f, &dprm)?, None));
         }
         let a = simplify(p, f, &pprm)?;
-        let b = decimate(&a.points, &a.faces, &dprm)?;
+        let planar_stats = a.stats;
+        let b = decimate_owned(a.points, a.faces, &dprm)?;
         let vertex_ids = b
             .vertex_ids
             .iter()
@@ -160,7 +161,7 @@ fn decimate_arrays<'py>(
                 face_ids,
                 ..b
             },
-            Some(a.stats),
+            Some(planar_stats),
         ))
     };
     let res = py.detach(|| {
