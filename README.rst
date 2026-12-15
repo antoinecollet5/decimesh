@@ -95,19 +95,22 @@ never touched. Check a result with ``edge_report``.
 ===============
 
 Everything runs in Rust, uses all the available cores and releases the GIL. On a
-2-core machine, for a synthetic 1.3-million-triangle terrain envelope:
+2-core machine, for synthetic terrain envelopes (terrain about 20 units high):
 
-==========================================  ==============  ========
-Operation                                   Triangles out   Time
-==========================================  ==============  ========
-``simplify_planar_arrays``                  240,000         0.35 s
-``decimate_arrays(max_error=0.01)``         33,950          4.3 s
-``decimate_arrays(max_error=0.05)``         6,932           3.2 s
-``decimate_arrays(max_error=0.2)``          1,930           2.8 s
-==========================================  ==============  ========
+==============================================  ===========  ==============  ========  ==============
+Operation                                       Triangles    Triangles out   Time      Peak memory
+                                                in                                     above input
+==============================================  ===========  ==============  ========  ==============
+``simplify_planar_arrays``                      1.3 M        240,000         0.35 s
+``decimate_arrays(max_error=0.01)``             1.3 M        33,934          5.0 s
+``decimate_arrays(max_error=0.05)``             1.3 M        6,960           3.4 s
+``decimate_arrays(max_error=0.2)``              1.3 M        1,890           3.0 s
+``simplify_planar_arrays``                      8.2 M        1,516,722       2.6 s     224 MiB
+``decimate_arrays(max_error=0.05)``             8.2 M        7,778           21 s      245 MiB
+==============================================  ===========  ==============  ========  ==============
 
-The terrain varies by about 20 units in height; both error bounds were checked
-independently with VTK. Reproduce with ``uv run python benchmark.py`` and
+About 30 bytes per input triangle on top of the input arrays, for both. Both error
+bounds were checked independently with VTK. Reproduce with ``uv run python benchmark.py`` and
 ``uv run python benchmark.py --max-error 0.05``.
 
 ==============

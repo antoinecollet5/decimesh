@@ -1,6 +1,6 @@
 [package]
 name = "decimesh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # pyo3 0.30 and rayon 1.12 need Rust 1.85.
 rust-version = "1.85"

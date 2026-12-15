@@ -65,9 +65,22 @@ pub struct DecimateOutput {
 }
 
 // ---------------------------------------------------------------- geometry helpers
-type Quad = [f64; 10];
+/// Quadric error Q(x) = x^T A x + 2 b.x + c, stored as [a00, a01, a02, b0, a11, a12, b1,
+/// a22, b2, c]. A vertex keeps its quadric in single precision, in coordinates relative to
+/// its own position (values stay small there, whatever the magnitude of the coordinates):
+/// 40 bytes per vertex instead of 80. Combinations are done in double precision.
+type Quad = [f32; 10];
+type Quad64 = [f64; 10];
 
-fn quad_add(a: &Quad, b: &Quad) -> Quad {
+fn quad64(q: &Quad) -> Quad64 {
+    q.map(f64::from)
+}
+
+fn quad32(q: &Quad64) -> Quad {
+    q.map(|x| x as f32)
+}
+
+fn quad_add(a: &Quad64, b: &Quad64) -> Quad64 {
     let mut r = [0.0; 10];
     for i in 0..10 {
         r[i] = a[i] + b[i];
@@ -75,21 +88,31 @@ fn quad_add(a: &Quad, b: &Quad) -> Quad {
     r
 }
 
-fn quad_eval(q: &Quad, p: [f64; 3]) -> f64 {
-    let [x, y, z] = p;
-    q[0] * x * x
-        + 2.0 * q[1] * x * y
-        + 2.0 * q[2] * x * z
-        + 2.0 * q[3] * x
-        + q[4] * y * y
-        + 2.0 * q[5] * y * z
-        + 2.0 * q[6] * y
-        + q[7] * z * z
-        + 2.0 * q[8] * z
-        + q[9]
+/// The same quadric, with the origin moved by `d`: with x = y + d,
+/// Q = y^T A y + 2 (b + A d).y + (c + 2 b.d + d^T A d).
+fn quad_shift(q: &Quad64, d: [f64; 3]) -> Quad64 {
+    let [a00, a01, a02, b0, a11, a12, b1, a22, b2, c] = *q;
+    let ad = [
+        a00 * d[0] + a01 * d[1] + a02 * d[2],
+        a01 * d[0] + a11 * d[1] + a12 * d[2],
+        a02 * d[0] + a12 * d[1] + a22 * d[2],
+    ];
+    [
+        a00,
+        a01,
+        a02,
+        b0 + ad[0],
+        a11,
+        a12,
+        b1 + ad[1],
+        a22,
+        b2 + ad[2],
+        c + 2.0 * (b0 * d[0] + b1 * d[1] + b2 * d[2]) + dot(ad, d),
+    ]
 }
 
-fn quad_of_face(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Quad {
+/// Area-weighted quadric of the plane of triangle abc, relative to `origin`.
+fn quad_of_face(a: [f64; 3], b: [f64; 3], c: [f64; 3], origin: [f64; 3]) -> Quad64 {
     let n = cross(sub(b, a), sub(c, a));
     let l = norm(n);
     if l.is_nan() || l <= 0.0 {
@@ -97,7 +120,7 @@ fn quad_of_face(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Quad {
     }
     let w = 0.5 * l; // area weight
     let n = [n[0] / l, n[1] / l, n[2] / l];
-    let d = -dot(n, a);
+    let d = -dot(n, sub(a, origin));
     [
         w * n[0] * n[0],
         w * n[0] * n[1],
@@ -202,48 +225,43 @@ struct Mesh<'a> {
     valive: Vec<bool>,
     kind: Vec<u8>,
     quad: Vec<Quad>,
-    /// For each removed input vertex, the alive face that owns it (NONE for alive vertices).
-    owner: Vec<u32>,
+    /// The removed input vertices owned by each face, as linked lists: `owned_head[f]` is
+    /// the first one, `owned_next[p]` the next after `p` (NONE ends a list). A collapse
+    /// moves whole lists, so they are updated in place instead of rebuilt every round.
+    owned_head: Vec<u32>,
+    owned_next: Vec<u32>,
     /// The input mesh, to measure distances to the input surface.
     input: Topo<'a>,
     // rebuilt every round
     vf_off: Vec<u32>,
     vf: Vec<u32>,
-    fp_off: Vec<u32>,
-    fp: Vec<u32>,
 }
 
 impl<'a> Mesh<'a> {
     /// Drop the dead faces once they are the majority, so that the work of every round
-    /// follows the size of the shrinking mesh. Face indices change: `owner` is remapped.
+    /// follows the size of the shrinking mesh. Face indices change.
     fn compact(&mut self, alive: usize) {
         if alive * 2 > self.tris.len() {
             return;
         }
-        let mut new_id = vec![NONE; self.tris.len()];
         let mut k = 0u32;
-        for (f, &al) in self.falive.iter().enumerate() {
-            if al {
-                new_id[f] = k;
+        for f in 0..self.tris.len() {
+            if self.falive[f] {
                 self.tris[k as usize] = self.tris[f];
                 self.face_src[k as usize] = self.face_src[f];
+                self.owned_head[k as usize] = self.owned_head[f];
                 k += 1;
             }
         }
         self.tris.truncate(k as usize);
         self.face_src.truncate(k as usize);
+        self.owned_head.truncate(k as usize);
         self.falive.clear();
         self.falive.resize(k as usize, true);
-        self.owner.par_iter_mut().for_each(|o| {
-            if *o != NONE {
-                *o = new_id[*o as usize];
-            }
-        });
     }
 
     fn rebuild(&mut self) {
         let nv = self.pts.len();
-        let nf = self.tris.len();
         self.vf_off.clear();
         self.vf_off.resize(nv + 1, 0);
         for (t, &al) in self.tris.iter().zip(&self.falive) {
@@ -267,25 +285,6 @@ impl<'a> Mesh<'a> {
                 }
             }
         }
-        self.fp_off.clear();
-        self.fp_off.resize(nf + 1, 0);
-        for &o in &self.owner {
-            if o != NONE {
-                self.fp_off[o as usize + 1] += 1;
-            }
-        }
-        for i in 0..nf {
-            self.fp_off[i + 1] += self.fp_off[i];
-        }
-        self.fp.resize(self.fp_off[nf] as usize, 0);
-        let mut cur: Vec<u32> = self.fp_off[..nf].to_vec();
-        for (p, &o) in self.owner.iter().enumerate() {
-            if o != NONE {
-                let c = &mut cur[o as usize];
-                self.fp[*c as usize] = p as u32;
-                *c += 1;
-            }
-        }
     }
 
     #[inline]
@@ -293,8 +292,15 @@ impl<'a> Mesh<'a> {
         &self.vf[self.vf_off[v as usize] as usize..self.vf_off[v as usize + 1] as usize]
     }
     #[inline]
-    fn owned(&self, f: u32) -> &[u32] {
-        &self.fp[self.fp_off[f as usize] as usize..self.fp_off[f as usize + 1] as usize]
+    fn owned(&self, f: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut p = self.owned_head[f as usize];
+        std::iter::from_fn(move || {
+            (p != NONE).then(|| {
+                let q = p;
+                p = self.owned_next[q as usize];
+                q
+            })
+        })
     }
     #[inline]
     fn p(&self, v: u32) -> [f64; 3] {
@@ -414,6 +420,64 @@ impl<'a> Mesh<'a> {
         (d, f)
     }
 
+    /// Exact certification of a new triangle `t` by a walk over the input mesh: from
+    /// the input faces around its corners (input vertices), visit the input faces whose
+    /// projection on the plane of `t` overlaps `t`, and add up the pieces within `tol`
+    /// (see `surface_ok_projected`). Finds exactly the faces under `t`, without gathering
+    /// candidates; returns `false` when the pieces found do not cover `t`.
+    fn surface_ok_walk(&self, t: [u32; 3], tol: f64) -> bool {
+        let Some(frame) = Frame::new(t.map(|w| self.p(w))) else {
+            return false;
+        };
+        let mut covered = 0.0f64;
+        let mut seen = SmallSet::new();
+        let mut stack: Vec<u32> = Vec::with_capacity(32);
+        let mut scratch = Scratch::default();
+        // the input faces under t are connected: start from one of them, found around
+        // the first corner (if they are not, the cover is incomplete and the caller uses
+        // another method)
+        let mut first = None;
+        for &g in self.input.faces_of(t[0]) {
+            seen.insert(g);
+            let p = self.input.tris[g as usize].map(|w| self.p(w));
+            let piece = frame.piece(p, tol, &mut scratch);
+            if !matches!(piece, Piece::Disjoint) {
+                first = Some((g, piece));
+                break;
+            }
+        }
+        let Some((g0, piece0)) = first else {
+            return false;
+        };
+        let mut pending = Some((g0, piece0));
+        loop {
+            let (g, piece) = match pending.take() {
+                Some(x) => x,
+                None => match stack.pop() {
+                    Some(g) => {
+                        let p = self.input.tris[g as usize].map(|w| self.p(w));
+                        (g, frame.piece(p, tol, &mut scratch))
+                    }
+                    None => break,
+                },
+            };
+            match piece {
+                Piece::Disjoint => continue,
+                Piece::Far => {}
+                Piece::Area(a) => covered += a,
+            }
+            if seen.len() > WALK_LIMIT {
+                return false;
+            }
+            for &h in &self.input.nbr[g as usize] {
+                if h != NONE && seen.insert(h) {
+                    stack.push(h);
+                }
+            }
+        }
+        (covered - frame.area).abs() <= 1e-7 * frame.area
+    }
+
     /// Exact certification of a new triangle `t` against the input faces `cands`, by
     /// projection on the plane of `t`.
     ///
@@ -423,116 +487,23 @@ impl<'a> Mesh<'a> {
     /// cover `t` exactly (their areas add up to the area of `t`), every point of `t` is
     /// within `tol` of the input surface. Returns `false` when this cannot be shown (a fold,
     /// a gap, a far part of the surface): the caller then uses `surface_ok`.
-    fn surface_ok_projected(&self, t: [u32; 3], cands: &[u32], tol: f64) -> bool {
-        let [p0, p1, p2] = t.map(|w| self.p(w));
-        let nrm = cross(sub(p1, p0), sub(p2, p0));
-        let area2 = norm(nrm);
-        if area2.is_nan() || area2 <= 0.0 {
+    fn surface_ok_projected(&self, t: [u32; 3], cands: &[Cand], tol: f64) -> bool {
+        let Some(frame) = Frame::new(t.map(|w| self.p(w))) else {
             return false;
-        }
-        let n = [nrm[0] / area2, nrm[1] / area2, nrm[2] / area2];
-        let e1 = {
-            let d = sub(p1, p0);
-            let l = norm(d);
-            [d[0] / l, d[1] / l, d[2] / l]
         };
-        let e2 = cross(n, e1);
-        let to2 = |q: [f64; 3]| {
-            let d = sub(q, p0);
-            ([dot(d, e1), dot(d, e2)], dot(d, n))
-        };
-        let tri2 = [to2(p0).0, to2(p1).0, to2(p2).0];
-        let (lo, hi) = (
-            [
-                tri2.iter().map(|q| q[0]).fold(f64::INFINITY, f64::min),
-                tri2.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min),
-            ],
-            [
-                tri2.iter().map(|q| q[0]).fold(f64::NEG_INFINITY, f64::max),
-                tri2.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max),
-            ],
-        );
-        let cross2 = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
-            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-        };
-        let area_t = 0.5 * cross2(tri2[0], tri2[1], tri2[2]);
-        let mut covered = 0.0f64;
-        let mut poly: Vec<[f64; 2]> = Vec::with_capacity(9);
-        let mut next: Vec<[f64; 2]> = Vec::with_capacity(9);
         // 3D box of t, grown by tol: faces entirely outside cannot be within tol of it
-        let mut blo = [f64::INFINITY; 3];
-        let mut bhi = [f64::NEG_INFINITY; 3];
-        for p in [p0, p1, p2] {
-            for k in 0..3 {
-                blo[k] = blo[k].min(p[k] - tol);
-                bhi[k] = bhi[k].max(p[k] + tol);
-            }
-        }
-        for &g in cands {
-            let o = self.input.tris[g as usize];
-            let op = o.map(|w| self.p(w));
-            if (0..3).any(|k| op.iter().all(|p| p[k] < blo[k]) || op.iter().all(|p| p[k] > bhi[k]))
-            {
+        let (blo, bhi) = frame.box3(tol);
+        let mut covered = 0.0f64;
+        let mut scratch = Scratch::default();
+        for c in cands {
+            if (0..3).any(|k| c.hi[k] < blo[k] || c.lo[k] > bhi[k]) {
                 continue;
             }
-            let qh = op.map(to2);
-            let q = qh.map(|x| x.0);
-            let h = qh.map(|x| x.1);
-            if q.iter().all(|a| a[0] < lo[0])
-                || q.iter().all(|a| a[0] > hi[0])
-                || q.iter().all(|a| a[1] < lo[1])
-                || q.iter().all(|a| a[1] > hi[1])
-            {
-                continue;
-            }
-            let area_o = cross2(q[0], q[1], q[2]);
-            if area_o.is_nan() || area_o <= 0.0 {
-                continue; // seen edge-on or from behind: it covers nothing
-            }
-            // clip t by the three half-planes of the projected face (Sutherland-Hodgman)
-            poly.clear();
-            poly.extend_from_slice(&tri2);
-            for k in 0..3 {
-                let (a, b) = (q[k], q[(k + 1) % 3]);
-                next.clear();
-                for i in 0..poly.len() {
-                    let (c, d) = (poly[i], poly[(i + 1) % poly.len()]);
-                    let (sc, sd) = (cross2(a, b, c), cross2(a, b, d));
-                    if sc >= 0.0 {
-                        next.push(c);
-                    }
-                    if (sc >= 0.0) != (sd >= 0.0) {
-                        let tt = sc / (sc - sd);
-                        next.push([c[0] + (d[0] - c[0]) * tt, c[1] + (d[1] - c[1]) * tt]);
-                    }
-                }
-                std::mem::swap(&mut poly, &mut next);
-                if poly.len() < 3 {
-                    break;
-                }
-            }
-            if poly.len() < 3 {
-                continue;
-            }
-            let mut a = 0.0;
-            for i in 1..poly.len() - 1 {
-                a += 0.5 * cross2(poly[0], poly[i], poly[i + 1]);
-            }
-            if a.is_nan() || a <= 0.0 {
-                continue;
-            }
-            // gap at the corners of the piece: height of the input face there
-            let gap_ok = poly.iter().all(|&c| {
-                let b0 = cross2(q[1], q[2], c) / area_o;
-                let b1 = cross2(q[2], q[0], c) / area_o;
-                let b2 = 1.0 - b0 - b1;
-                (b0 * h[0] + b1 * h[1] + b2 * h[2]).abs() <= tol
-            });
-            if gap_ok {
+            if let Piece::Area(a) = frame.piece(c.p, tol, &mut scratch) {
                 covered += a;
             }
         }
-        (covered - area_t).abs() <= 1e-7 * area_t
+        (covered - frame.area).abs() <= 1e-7 * frame.area
     }
 
     /// Is the whole triangle `t` (whose corners are input vertices) within `tol` of the
@@ -710,7 +681,7 @@ impl<'a> Mesh<'a> {
             }
             best
         };
-        for p in std::iter::once(u).chain(fu.iter().flat_map(|&f| self.owned(f).iter().copied())) {
+        for p in std::iter::once(u).chain(fu.iter().flat_map(|&f| self.owned(f))) {
             let (d, f) = closest(self.p(p));
             if d > tol2 {
                 return false;
@@ -722,7 +693,7 @@ impl<'a> Mesh<'a> {
         // input faces that may lie under the new faces: those around u, its ring and the
         // removed vertices owned by the faces of u and v; if that is not enough to certify
         // a face, also those owned by the faces around the ring, then the cell method
-        let gather = |wide: bool| -> Vec<u32> {
+        let gather = |wide: bool| -> Vec<Cand> {
             let mut verts: Vec<u32> = Vec::with_capacity(64);
             verts.push(u);
             for &f in fu {
@@ -732,12 +703,12 @@ impl<'a> Mesh<'a> {
             if wide {
                 for i in 0..ring_len {
                     for &f in self.faces_of(verts[i]) {
-                        verts.extend_from_slice(self.owned(f));
+                        verts.extend(self.owned(f));
                     }
                 }
             } else {
                 for &f in fu.iter().chain(self.faces_of(v)) {
-                    verts.extend_from_slice(self.owned(f));
+                    verts.extend(self.owned(f));
                 }
             }
             verts.sort_unstable();
@@ -748,12 +719,30 @@ impl<'a> Mesh<'a> {
                 .collect();
             cands.sort_unstable();
             cands.dedup();
+            // coordinates and boxes in one contiguous buffer: every new face scans them
             cands
+                .iter()
+                .map(|&g| {
+                    let p = self.input.tris[g as usize].map(|w| self.p(w));
+                    let mut lo = p[0];
+                    let mut hi = p[0];
+                    for q in &p[1..] {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(q[k]);
+                            hi[k] = hi[k].max(q[k]);
+                        }
+                    }
+                    Cand { p, lo, hi }
+                })
+                .collect::<Vec<Cand>>()
         };
-        let near = gather(false);
-        let mut wide: Option<Vec<u32>> = None;
+        // cheapest first: the walk under each new face; then gathered candidates (near,
+        // then wide); then the cell method
+        let mut near: Option<Vec<Cand>> = None;
+        let mut wide: Option<Vec<Cand>> = None;
         new_faces.iter().all(|&t| {
-            self.surface_ok_projected(t, &near, tol)
+            self.surface_ok_walk(t, tol)
+                || self.surface_ok_projected(t, near.get_or_insert_with(|| gather(false)), tol)
                 || self.surface_ok_projected(t, wide.get_or_insert_with(|| gather(true)), tol)
                 || self.surface_ok(t, tol)
         })
@@ -779,7 +768,7 @@ impl<'a> Mesh<'a> {
 
     /// Best candidate collapse of u by the cheap tests (topology, flips, quality, distance
     /// of u), skipping the `skip` best ones (they failed the full error check): (cost, v).
-    fn best_collapse(&self, u: u32, skip: u8, prm: &Ctx) -> Option<(f64, u32)> {
+    fn best_collapse(&self, u: u32, skip: u8, prm: &Ctx) -> Option<(f32, u32)> {
         if !self.valive[u as usize] || self.kind[u as usize] != FREE {
             return None;
         }
@@ -789,13 +778,14 @@ impl<'a> Mesh<'a> {
         if fu.len() < 3 || ring_u.len() != fu.len() {
             return None; // not a single closed fan
         }
-        let qu = &self.quad[u as usize];
+        let qu = quad64(&self.quad[u as usize]);
         let mut cands: Vec<(f64, u32)> = ring_u
             .iter()
             .filter(|&&v| self.kind[v as usize] != SINGULAR)
             .map(|&v| {
                 (
-                    quad_eval(&quad_add(qu, &self.quad[v as usize]), self.p(v)),
+                    quad_shift(&qu, sub(self.p(v), self.p(u)))[9]
+                        + f64::from(self.quad[v as usize][9]),
                     v,
                 )
             })
@@ -810,7 +800,7 @@ impl<'a> Mesh<'a> {
                 && self.u_close(u, v, tol2)
             {
                 if seen == skip {
-                    return Some((cost.max(0.0), v));
+                    return Some((cost.max(0.0) as f32, v));
                 }
                 seen += 1;
             }
@@ -823,6 +813,233 @@ struct Ctx {
     cos_max: f64,
     min_q: f64,
     tol: f64,
+}
+
+/// A small set of u32 (open addressing, linear probing), cleared by dropping it.
+struct SmallSet {
+    slots: Vec<u32>,
+    len: usize,
+}
+
+impl SmallSet {
+    fn new() -> Self {
+        SmallSet {
+            slots: vec![NONE; 64],
+            len: 0,
+        }
+    }
+
+    /// Inserts `x` (not NONE); returns `false` if it was already there.
+    fn insert(&mut self, x: u32) -> bool {
+        if 2 * (self.len + 1) > self.slots.len() {
+            let grown = vec![NONE; self.slots.len() * 2];
+            let old = std::mem::replace(&mut self.slots, grown);
+            self.len = 0;
+            for y in old.into_iter().filter(|&y| y != NONE) {
+                self.insert(y);
+            }
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = (x.wrapping_mul(0x9E37_79B1) >> 7) as usize & mask;
+        loop {
+            match self.slots[i] {
+                NONE => {
+                    self.slots[i] = x;
+                    self.len += 1;
+                    return true;
+                }
+                y if y == x => return false,
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// Max number of input faces visited by `Mesh::surface_ok_walk` for one new face.
+const WALK_LIMIT: usize = 4096;
+
+/// A new triangle in its own plane: origin at its first corner, `e1` along its first
+/// edge, `n` its unit normal (so its corners are counterclockwise in 2D).
+struct Frame {
+    p0: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+    n: [f64; 3],
+    tri: [[f64; 2]; 3],
+    lo: [f64; 2],
+    hi: [f64; 2],
+    area: f64,
+    corners: [[f64; 3]; 3],
+}
+
+/// What an input face contributes to the cover of a new triangle.
+enum Piece {
+    /// Its projection does not overlap the triangle.
+    Disjoint,
+    /// It overlaps, but is seen from behind, or the gap exceeds the tolerance somewhere.
+    Far,
+    /// Area of the overlap, where the gap is within the tolerance.
+    Area(f64),
+}
+
+#[derive(Default)]
+struct Scratch {
+    poly: Vec<[f64; 2]>,
+    next: Vec<[f64; 2]>,
+}
+
+#[inline]
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+impl Frame {
+    fn new(corners: [[f64; 3]; 3]) -> Option<Frame> {
+        let [p0, p1, p2] = corners;
+        let nrm = cross(sub(p1, p0), sub(p2, p0));
+        let area2 = norm(nrm);
+        if area2.is_nan() || area2 <= 0.0 {
+            return None;
+        }
+        let n = [nrm[0] / area2, nrm[1] / area2, nrm[2] / area2];
+        let d = sub(p1, p0);
+        let l = norm(d);
+        let e1 = [d[0] / l, d[1] / l, d[2] / l];
+        let e2 = cross(n, e1);
+        let mut f = Frame {
+            p0,
+            e1,
+            e2,
+            n,
+            tri: [[0.0; 2]; 3],
+            lo: [0.0; 2],
+            hi: [0.0; 2],
+            area: 0.0,
+            corners,
+        };
+        f.tri = corners.map(|q| f.to2(q).0);
+        f.lo = [
+            f.tri.iter().map(|q| q[0]).fold(f64::INFINITY, f64::min),
+            f.tri.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min),
+        ];
+        f.hi = [
+            f.tri.iter().map(|q| q[0]).fold(f64::NEG_INFINITY, f64::max),
+            f.tri.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max),
+        ];
+        f.area = 0.5 * cross2(f.tri[0], f.tri[1], f.tri[2]);
+        Some(f)
+    }
+
+    #[inline]
+    fn to2(&self, q: [f64; 3]) -> ([f64; 2], f64) {
+        let d = sub(q, self.p0);
+        ([dot(d, self.e1), dot(d, self.e2)], dot(d, self.n))
+    }
+
+    fn box3(&self, tol: f64) -> ([f64; 3], [f64; 3]) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &self.corners {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k] - tol);
+                hi[k] = hi[k].max(p[k] + tol);
+            }
+        }
+        (lo, hi)
+    }
+
+    /// The piece of the triangle covered by the input face `op`. On a piece, the gap
+    /// between the triangle and the input face (along `n`) is linear: it is within
+    /// `tol` everywhere if it is at the corners of the piece.
+    fn piece(&self, op: [[f64; 3]; 3], tol: f64, s: &mut Scratch) -> Piece {
+        let qh = op.map(|w| self.to2(w));
+        let q = qh.map(|x| x.0);
+        let h = qh.map(|x| x.1);
+        if q.iter().all(|a| a[0] < self.lo[0])
+            || q.iter().all(|a| a[0] > self.hi[0])
+            || q.iter().all(|a| a[1] < self.lo[1])
+            || q.iter().all(|a| a[1] > self.hi[1])
+        {
+            return Piece::Disjoint;
+        }
+        let tri = &self.tri;
+        // separating edge: the projected face is outside one edge of the triangle
+        if (0..3).any(|k| {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            q.iter().all(|&c| cross2(a, b, c) <= 0.0)
+        }) {
+            return Piece::Disjoint;
+        }
+        let area_o = cross2(q[0], q[1], q[2]);
+        if area_o.is_nan() || area_o <= 0.0 {
+            return Piece::Far; // seen edge-on or from behind: it covers nothing
+        }
+        // fast path: the projected face lies inside the triangle
+        let inside = |c: [f64; 2]| {
+            cross2(tri[0], tri[1], c) >= 0.0
+                && cross2(tri[1], tri[2], c) >= 0.0
+                && cross2(tri[2], tri[0], c) >= 0.0
+        };
+        if q.iter().all(|&c| inside(c)) {
+            return if h.iter().all(|x| x.abs() <= tol) {
+                Piece::Area(0.5 * area_o)
+            } else {
+                Piece::Far
+            };
+        }
+        // clip the triangle by the three half-planes of the face (Sutherland-Hodgman)
+        let (poly, next) = (&mut s.poly, &mut s.next);
+        poly.clear();
+        poly.extend_from_slice(tri);
+        for k in 0..3 {
+            let (a, b) = (q[k], q[(k + 1) % 3]);
+            next.clear();
+            for i in 0..poly.len() {
+                let (c, d) = (poly[i], poly[(i + 1) % poly.len()]);
+                let (sc, sd) = (cross2(a, b, c), cross2(a, b, d));
+                if sc >= 0.0 {
+                    next.push(c);
+                }
+                if (sc >= 0.0) != (sd >= 0.0) {
+                    let tt = sc / (sc - sd);
+                    next.push([c[0] + (d[0] - c[0]) * tt, c[1] + (d[1] - c[1]) * tt]);
+                }
+            }
+            std::mem::swap(poly, next);
+            if poly.len() < 3 {
+                return Piece::Disjoint;
+            }
+        }
+        let mut a = 0.0;
+        for i in 1..poly.len() - 1 {
+            a += 0.5 * cross2(poly[0], poly[i], poly[i + 1]);
+        }
+        if a.is_nan() || a <= 0.0 {
+            return Piece::Disjoint;
+        }
+        let gap_ok = poly.iter().all(|&c| {
+            let b0 = cross2(q[1], q[2], c) / area_o;
+            let b1 = cross2(q[2], q[0], c) / area_o;
+            let b2 = 1.0 - b0 - b1;
+            (b0 * h[0] + b1 * h[1] + b2 * h[2]).abs() <= tol
+        });
+        if gap_ok {
+            Piece::Area(a)
+        } else {
+            Piece::Far
+        }
+    }
+}
+
+/// An input face near a collapse: its corners and bounding box.
+struct Cand {
+    p: [[f64; 3]; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
 }
 
 #[derive(Default)]
@@ -904,7 +1121,150 @@ fn vertex_kinds(topo: &Topo, tris: &[[u32; 3]], nv: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Spread the 21 low bits of `x` to every third bit.
+fn spread3(x: u64) -> u64 {
+    let mut x = x & 0x1f_ffff;
+    x = (x | (x << 32)) & 0x001f_0000_0000_ffff;
+    x = (x | (x << 16)) & 0x001f_0000_ff00_00ff;
+    x = (x | (x << 8)) & 0x100f_00f0_0f00_f00f;
+    x = (x | (x << 4)) & 0x10c3_0c30_c30c_30c3;
+    x = (x | (x << 2)) & 0x1249_2492_4924_9249;
+    x
+}
+
+/// Mesh reordered along a Morton (Z-order) curve, with the maps back to the input.
+struct Ordered {
+    pts: Vec<[f64; 3]>,
+    tris: Vec<[u32; 3]>,
+    old_vertex: Vec<u32>,
+    old_face: Vec<u32>,
+}
+
+fn check_input(pts: &[[f64; 3]], tris: &[[u32; 3]]) -> Result<(), String> {
+    let nv = pts.len();
+    if nv >= NONE as usize || tris.len() * 3 >= NONE as usize {
+        return Err("mesh too large for 32-bit indices".into());
+    }
+    if let Some(bad) = tris
+        .par_iter()
+        .find_any(|t| t.iter().any(|&v| v as usize >= nv))
+    {
+        return Err(format!("face {:?} references a vertex out of range", bad));
+    }
+    Ok(())
+}
+
+/// Vertices and faces close in space end up close in memory: the work is dominated by
+/// memory accesses to the neighbourhood of each collapse.
+fn morton_order(pts: &[[f64; 3]], tris: &[[u32; 3]]) -> Ordered {
+    let nv = pts.len();
+    // Morton order of the vertices
+    let (lo, hi) = pts
+        .par_iter()
+        .fold(
+            || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            |(mut lo, mut hi), p| {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                (lo, hi)
+            },
+        )
+        .reduce(
+            || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            |a, b| {
+                (
+                    [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+                    [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+                )
+            },
+        );
+    let ext = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f64, f64::max);
+    let scale = if ext > 0.0 {
+        ((1u64 << 21) - 1) as f64 / ext
+    } else {
+        0.0
+    };
+    let mut order: Vec<(u64, u32)> = pts
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let c = |k: usize| ((p[k] - lo[k]) * scale) as u64;
+            (
+                spread3(c(0)) | (spread3(c(1)) << 1) | (spread3(c(2)) << 2),
+                i as u32,
+            )
+        })
+        .collect();
+    order.par_sort_unstable();
+    let old_of_new: Vec<u32> = order.iter().map(|&(_, i)| i).collect();
+    drop(order);
+    let mut new_of_old = vec![0u32; nv];
+    for (n, &o) in old_of_new.iter().enumerate() {
+        new_of_old[o as usize] = n as u32;
+    }
+    let pts2: Vec<[f64; 3]> = old_of_new.par_iter().map(|&o| pts[o as usize]).collect();
+    // faces in the order of their smallest (new) vertex
+    let mut forder: Vec<(u32, u32)> = tris
+        .par_iter()
+        .enumerate()
+        .map(|(f, t)| {
+            let m = t.iter().map(|&v| new_of_old[v as usize]).min().unwrap_or(0);
+            (m, f as u32)
+        })
+        .collect();
+    forder.par_sort_unstable();
+    let old_face: Vec<u32> = forder.iter().map(|&(_, f)| f).collect();
+    drop(forder);
+    let tris2: Vec<[u32; 3]> = old_face
+        .par_iter()
+        .map(|&f| tris[f as usize].map(|v| new_of_old[v as usize]))
+        .collect();
+    drop(new_of_old);
+    Ordered {
+        pts: pts2,
+        tris: tris2,
+        old_vertex: old_of_new,
+        old_face,
+    }
+}
+
+fn run_ordered(o: Ordered, prm: &DecimateParams) -> Result<DecimateOutput, String> {
+    let mut out = decimate_ordered(&o.pts, &o.tris, prm)?;
+    for v in out.vertex_ids.iter_mut() {
+        *v = o.old_vertex[*v as usize];
+    }
+    for f in out.face_ids.iter_mut() {
+        *f = o.old_face[*f as usize];
+    }
+    Ok(out)
+}
+
+/// Decimate within `prm.max_error` (see the module documentation).
 pub fn decimate(
+    pts: &[[f64; 3]],
+    tris: &[[u32; 3]],
+    prm: &DecimateParams,
+) -> Result<DecimateOutput, String> {
+    check_input(pts, tris)?;
+    run_ordered(morton_order(pts, tris), prm)
+}
+
+/// Like `decimate`, but takes the mesh, and frees it once reordered.
+pub fn decimate_owned(
+    pts: Vec<[f64; 3]>,
+    tris: Vec<[u32; 3]>,
+    prm: &DecimateParams,
+) -> Result<DecimateOutput, String> {
+    check_input(&pts, &tris)?;
+    let o = morton_order(&pts, &tris);
+    drop(tris);
+    drop(pts);
+    run_ordered(o, prm)
+}
+
+fn decimate_ordered(
     pts: &[[f64; 3]],
     tris: &[[u32; 3]],
     prm: &DecimateParams,
@@ -936,13 +1296,13 @@ pub fn decimate(
             .into_par_iter()
             .map(|v| {
                 let mut q = [0.0; 10];
+                let o = pts[v as usize];
                 for &f in topo.faces_of(v) {
                     let t = tris[f as usize];
-                    let fq =
-                        quad_of_face(pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]);
-                    q = quad_add(&q, &fq);
+                    let [a, b, c] = t.map(|w| pts[w as usize]);
+                    q = quad_add(&q, &quad_of_face(a, b, c, o));
                 }
-                q
+                quad32(&q)
             })
             .collect();
         (kind, quad)
@@ -957,12 +1317,11 @@ pub fn decimate(
         valive: vec![true; nv],
         kind,
         quad,
-        owner: vec![NONE; nv],
+        owned_head: vec![NONE; nf],
+        owned_next: vec![NONE; nv],
         input: topo,
         vf_off: Vec::new(),
         vf: Vec::new(),
-        fp_off: Vec::new(),
-        fp: Vec::new(),
     };
     // vertices used by no face are dropped (they are not part of the surface)
     let ctx = Ctx {
@@ -976,13 +1335,19 @@ pub fn decimate(
     };
 
     let mut faces_alive = nf;
+    // vertices to (re-)evaluate, and vertices that have a candidate collapse: kept as
+    // lists, so that the work of a round follows what changed, not the size of the mesh
     let mut dirty = vec![true; nv];
-    let mut cand: Vec<(f64, u32)> = vec![(0.0, NONE); nv];
+    let mut dirty_list: Vec<u32> = (0..nv as u32).collect();
+    let mut cand: Vec<(f32, u32)> = vec![(0.0, NONE); nv];
+    let mut in_cands = vec![false; nv];
+    let mut cand_list: Vec<u32> = Vec::new();
     // number of candidates of each vertex that failed the full error check, since its
     // neighbourhood last changed
     let mut skip: Vec<u8> = vec![0; nv];
     let mut stamp: Vec<u32> = vec![0; nv];
     let mut ring_a = Vec::new();
+    let mut list: Vec<(f32, u32)> = Vec::new();
 
     for round in 1..=prm.max_rounds as u32 {
         if prm.target_faces > 0 && faces_alive <= prm.target_faces {
@@ -991,11 +1356,8 @@ pub fn decimate(
         m.compact(faces_alive);
         m.rebuild();
         // evaluate the vertices whose neighbourhood changed
-        let todo: Vec<u32> = (0..nv as u32)
-            .into_par_iter()
-            .filter(|&v| dirty[v as usize])
-            .collect();
-        let evals: Vec<(f64, u32)> = todo
+        let todo = std::mem::take(&mut dirty_list);
+        let evals: Vec<(f32, u32)> = todo
             .par_iter()
             .map(|&u| {
                 m.best_collapse(u, skip[u as usize], &ctx)
@@ -1005,15 +1367,21 @@ pub fn decimate(
         for (&u, e) in todo.iter().zip(evals) {
             cand[u as usize] = e;
             dirty[u as usize] = false;
+            if e.1 != NONE && !in_cands[u as usize] {
+                in_cands[u as usize] = true;
+                cand_list.push(u);
+            }
         }
-        let mut list: Vec<(f64, u32)> = (0..nv as u32)
-            .into_par_iter()
-            .filter(|&u| cand[u as usize].1 != NONE && m.valive[u as usize])
-            .map(|u| (cand[u as usize].0, u))
-            .collect();
-        if list.is_empty() {
+        cand_list.retain(|&u| {
+            let keep = cand[u as usize].1 != NONE && m.valive[u as usize];
+            in_cands[u as usize] = keep;
+            keep
+        });
+        if cand_list.is_empty() {
             break;
         }
+        list.clear();
+        list.extend(cand_list.iter().map(|&u| (cand[u as usize].0, u)));
         list.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
         // independent set: closed one-rings pairwise disjoint
@@ -1027,8 +1395,11 @@ pub fn decimate(
             if budget < 2 {
                 break;
             }
+            if stamp[u as usize] == round {
+                continue;
+            }
             m.ring(u, &mut ring_a);
-            if stamp[u as usize] == round || ring_a.iter().any(|&w| stamp[w as usize] == round) {
+            if ring_a.iter().any(|&w| stamp[w as usize] == round) {
                 continue;
             }
             stamp[u as usize] = round;
@@ -1043,7 +1414,8 @@ pub fn decimate(
         }
         stats.rounds = round as usize;
 
-        // ownership of the points of the changed faces, computed before any change
+        // full validation and new owners of the points of the changed faces, computed
+        // before any change (the collapses of a round do not interfere)
         let plans: Vec<Option<Plan>> = accepted
             .par_iter()
             .map(|&(u, v)| {
@@ -1058,28 +1430,35 @@ pub fn decimate(
             })
             .collect();
 
+        let mark = |w: u32, dirty: &mut Vec<bool>, list: &mut Vec<u32>| {
+            if !dirty[w as usize] {
+                dirty[w as usize] = true;
+                list.push(w);
+            }
+        };
         for (&(u, v), plan) in accepted.iter().zip(plans) {
             let Some(plan) = plan else {
                 // failed the full check: try the next candidate of u (at most
                 // MAX_ERROR_CHECKS of them until its neighbourhood changes)
                 skip[u as usize] = skip[u as usize].saturating_add(1);
                 if (skip[u as usize] as usize) < MAX_ERROR_CHECKS {
-                    dirty[u as usize] = true;
+                    mark(u, &mut dirty, &mut dirty_list);
                 } else {
                     cand[u as usize] = (0.0, NONE);
                 }
                 continue;
             };
-            // mark the 2-ring (in the old connectivity) for re-evaluation
             // re-evaluate the vertices whose faces change; the others keep their cached
             // candidate, re-validated in full before it is applied
             m.ring(u, &mut ring_a);
             for &w in &ring_a {
-                dirty[w as usize] = true;
+                mark(w, &mut dirty, &mut dirty_list);
                 skip[w as usize] = 0;
             }
             for i in m.vf_off[u as usize]..m.vf_off[u as usize + 1] {
                 let f = m.vf[i as usize] as usize;
+                // every point owned by the faces of u gets a new owner (in the plan)
+                m.owned_head[f] = NONE;
                 let t = &mut m.tris[f];
                 if t.contains(&v) {
                     m.falive[f] = false;
@@ -1092,11 +1471,13 @@ pub fn decimate(
                     }
                 }
             }
-            m.quad[v as usize] = quad_add(&m.quad[v as usize], &m.quad[u as usize]);
+            let moved = quad_shift(&quad64(&m.quad[u as usize]), sub(m.p(v), m.p(u)));
+            m.quad[v as usize] = quad32(&quad_add(&moved, &quad64(&m.quad[v as usize])));
             m.valive[u as usize] = false;
             cand[u as usize] = (0.0, NONE);
             for (p, f) in plan.owners {
-                m.owner[p as usize] = f;
+                m.owned_next[p as usize] = m.owned_head[f as usize];
+                m.owned_head[f as usize] = p;
             }
             stats.collapses += 1;
         }
