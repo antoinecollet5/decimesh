@@ -467,8 +467,7 @@ fn grow_patches(t: &Topo, prm: &Params, dist_tol: f64) -> Patches {
             while i < faces.len() {
                 let f = faces[i] as usize;
                 i += 1;
-                for k in 0..3 {
-                    let g = t.nbr[f][k];
+                for &g in &t.nbr[f] {
                     if g == NONE || patch_id[g as usize] != NONE {
                         continue;
                     }
